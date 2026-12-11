@@ -89,6 +89,20 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// A heap's size: room for a maximum-size piece without keeping 128 MiB
+    /// for the small readback and shared buffers used in gameplay.
+    fn heap_size(self) -> u64 {
+        match self {
+            Self::ReadBack | Self::Shared => MOST,
+            Self::Card | Self::Upload => HEAP,
+        }
+    }
+
+    /// Whether a piece of `len` bytes fits in a heap of this kind.
+    fn holds(self, len: u64) -> bool {
+        len <= self.heap_size()
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
@@ -97,12 +111,13 @@ impl Kind {
 
 struct Heap<T = ID3D12Heap> {
     heap: T,
+    capacity: u64,
     free: Free,
 }
 
 impl<T> Heap<T> {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.capacity)
     }
 }
 
@@ -279,6 +294,16 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Live placed ranges and their backing heap capacity in bytes, by `Kind`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn occupancy() -> [(u64, u64); 4] {
+    pools().each_ref().map(|pool| {
+        pool.heaps.iter().flatten().fold((0, 0), |(used, capacity), heap| {
+            (used + (heap.capacity - heap.free.bytes), capacity + heap.capacity)
+        })
+    })
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -294,12 +319,16 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if !kind.holds(len) {
+        return None;
+    }
     let attempt = match pools()[kind as usize].request(len, Instant::now)? {
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    let capacity = kind.heap_size();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -335,8 +364,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", capacity);
+    crate::hostmem::heap_of_pieces(kind.place(), capacity);
     crate::residency::set_heap(
         device,
         &heap,
@@ -345,7 +374,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        capacity,
+        free: Free::first_taken(capacity, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -392,7 +422,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.capacity);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -669,7 +699,7 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap { heap: 17u8, capacity: HEAP, free: Free::first_taken(HEAP, HEAP) })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -782,16 +812,34 @@ mod tests {
     }
 
     /// A heap as large as its largest piece: that piece fills it and
-    /// leaves no free piece behind.
+    /// leaves no free piece behind. The readback and shared heaps are that
+    /// size; the card's and upload's are the larger `HEAP`.
     #[test]
     fn a_heap_filled_by_one_piece_is_empty_once_it_is_back() {
-        let mut free = Free::first_taken(MOST, MOST);
-        assert!(free.pieces.is_empty());
-        assert!(!free.empty(MOST));
-        assert_eq!(free.fit(STEP), None);
-        free.give_back(0, MOST);
-        assert!(free.empty(MOST));
-        assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &MOST)]);
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            let capacity = kind.heap_size();
+            assert_eq!(capacity, MOST);
+            let mut free = Free::first_taken(capacity, MOST);
+            assert!(free.pieces.is_empty());
+            assert!(!free.empty(capacity));
+            assert_eq!(free.fit(STEP), None);
+            free.give_back(0, MOST);
+            assert!(free.empty(capacity));
+            assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &capacity)]);
+        }
+        assert_eq!(Kind::Card.heap_size(), HEAP);
+        assert_eq!(Kind::Upload.heap_size(), HEAP);
+    }
+
+    /// Every piece a buffer or tile can ask for fits its kind's heap: the
+    /// `take` guard refuses only what `piece_len` and `tiles` already refuse.
+    #[test]
+    fn every_heap_kind_holds_the_largest_placed_piece() {
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert!(kind.holds(MOST));
+            assert!(kind.holds(kind.heap_size()));
+            assert!(!kind.holds(kind.heap_size() + STEP));
+        }
     }
 
     #[test]
